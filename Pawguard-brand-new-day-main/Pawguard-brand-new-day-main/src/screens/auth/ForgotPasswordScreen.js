@@ -17,6 +17,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon from '../../components/Icon';
 
 import { supabase } from '../../config/supabase';
+import { useAuth } from '../../context/AuthContext';
 import { colors, fonts } from '../../Theme';
 
 // ---------------------------------------------------------
@@ -46,8 +47,27 @@ export default function ForgotPasswordScreen({ navigation, route }) {
   const [error, setError] = useState('');
   const [cooldown, setCooldown] = useState(0);
 
+  const { beginRecovery, endRecovery } = useAuth();
+
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  // True from a correct code until the new password is saved
+  const inRecovery = useRef(false);
+
+  useEffect(() => () => {
+    mounted.current = false;
+    // Left the screen without saving a new password: log out again,
+    // so having the code alone does not keep anyone signed in.
+    if (inRecovery.current) {
+      inRecovery.current = false;
+      endRecovery({ keepSession: false });
+    }
+  }, []);
+
+  const cancelRecovery = async () => {
+    if (!inRecovery.current) return;
+    inRecovery.current = false;
+    await endRecovery({ keepSession: false });
+  };
 
   // Resend countdown
   useEffect(() => {
@@ -70,6 +90,23 @@ export default function ForgotPasswordScreen({ navigation, route }) {
 
     setBusy(true);
     try {
+      // Only registered, confirmed accounts can reset a password
+      const { data: status, error: checkErr } = await supabase.rpc('check_reset_email', {
+        p_email: cleanEmail,
+      });
+      if (checkErr) {
+        setError('Could not check this email. Check your internet and try again.');
+        return;
+      }
+      if (status === 'not_found') {
+        setError('No PawGuard account uses this email. Check the spelling or create an account.');
+        return;
+      }
+      if (status === 'unconfirmed') {
+        setError('This account is not confirmed yet. Log in to get a confirmation code first.');
+        return;
+      }
+
       const { error: err } = await supabase.auth.resetPasswordForEmail(cleanEmail);
       if (err) {
         if (err.status === 429 || /rate|seconds/i.test(err.message)) {
@@ -79,7 +116,6 @@ export default function ForgotPasswordScreen({ navigation, route }) {
         }
         return;
       }
-      // Same message whether or not the email has an account (privacy)
       setStep('code');
       setCode('');
       setCooldown(RESEND_SECONDS);
@@ -99,6 +135,9 @@ export default function ForgotPasswordScreen({ navigation, route }) {
     }
 
     setBusy(true);
+    // Tell AuthContext not to open the app when this code signs the user in
+    beginRecovery();
+    inRecovery.current = true;
     try {
       const { error: err } = await supabase.auth.verifyOtp({
         email: cleanEmail,
@@ -106,6 +145,7 @@ export default function ForgotPasswordScreen({ navigation, route }) {
         type: 'recovery',
       });
       if (err) {
+        await cancelRecovery();
         setError('That code is wrong or has expired. Check the email or send a new code.');
         return;
       }
@@ -136,6 +176,7 @@ export default function ForgotPasswordScreen({ navigation, route }) {
         if (/different from the old/i.test(err.message)) {
           setError('Choose a password different from your old one.');
         } else if (/session/i.test(err.message)) {
+          await cancelRecovery();
           setError('Your reset session expired. Please request a new code.');
           setStep('email');
         } else {
@@ -144,9 +185,11 @@ export default function ForgotPasswordScreen({ navigation, route }) {
         return;
       }
 
-      // The user is now signed in with the new password.
+      // Done: let AuthContext use the session, which opens the app
+      // with the user signed in under the new password.
+      inRecovery.current = false;
       Alert.alert('Password changed', 'Your new password is saved.');
-      if (mounted.current && navigation?.canGoBack?.()) navigation.goBack();
+      await endRecovery({ keepSession: true });
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -156,7 +199,7 @@ export default function ForgotPasswordScreen({ navigation, route }) {
   // UI
   // ---------------------------------------------------------
   const titles = {
-    email: ['Forgot password', 'Enter the email you signed up with. We will send you a 6-digit code.'],
+    email: ['Forgot password', `Enter the email you signed up with. We will send you a ${CODE_LENGTH}-digit code.`],
     code: ['Enter the code', `We sent a ${CODE_LENGTH}-digit code to ${cleanEmail}. It may take a minute, and check your spam folder.`],
     password: ['New password', `Choose a new password with at least ${MIN_PASSWORD} characters.`],
   };
@@ -206,6 +249,7 @@ export default function ForgotPasswordScreen({ navigation, route }) {
         {step === 'code' && (
           <>
             <TextInput
+              key="code"
               style={[styles.input, styles.codeInput]}
               value={code}
               onChangeText={(t) => setCode(t.replace(/\D/g, '').slice(0, CODE_LENGTH))}
@@ -236,7 +280,8 @@ export default function ForgotPasswordScreen({ navigation, route }) {
           <>
             <View style={styles.passwordRow}>
               <TextInput
-                style={[styles.input, styles.passwordInput]}
+                key="new-password"
+                style={[styles.input, styles.secureInput, styles.passwordInput]}
                 value={password}
                 onChangeText={setPassword}
                 placeholder="New password"
@@ -256,7 +301,8 @@ export default function ForgotPasswordScreen({ navigation, route }) {
               </TouchableOpacity>
             </View>
             <TextInput
-              style={styles.input}
+              key="confirm-password"
+              style={[styles.input, styles.secureInput]}
               value={confirm}
               onChangeText={setConfirm}
               placeholder="Confirm new password"
@@ -328,7 +374,13 @@ const styles = StyleSheet.create({
     fontFamily: fonts.regular,
     fontSize: 16,
     color: colors.ink,
+    letterSpacing: 0,
     marginBottom: 12,
+  },
+  // Password fields: normal spacing so the hidden dots are not spread out
+  secureInput: {
+    letterSpacing: 0,
+    fontSize: 16,
   },
   codeInput: {
     fontFamily: fonts.medium,

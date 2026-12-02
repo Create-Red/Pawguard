@@ -59,7 +59,7 @@ export default function DeviceMonitoringScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  const loadDevices = async ({ pull = false } = {}) => {
+  const loadDevices = async ({ pull = false, silent = false } = {}) => {
     if (pull) setRefreshing(true);
 
     try {
@@ -77,27 +77,31 @@ export default function DeviceMonitoringScreen() {
             profiles!dogs_owner_id_fkey (
               name
             )
-          ),
-          sensor_data (
-            timestamp_utc
           )
         `);
 
       if (error) throw error;
 
+      // Latest reading per device. (Embedding sensor_data above returned
+      // only part of the thousands of readings, often not the newest one,
+      // so a working collar showed as Offline.)
+      const latestTimes = await Promise.all(
+        (data || []).map(async (device) => {
+          const { data: last } = await supabase
+            .from('sensor_data')
+            .select('timestamp_utc')
+            .eq('device_id', device.id)
+            .order('timestamp_utc', { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          return last?.timestamp_utc ?? null;
+        })
+      );
+
       const now = Date.now();
 
-      const formatted = (data || []).map((device) => {
-        const readings = device.sensor_data || [];
-
-        const latest = readings.reduce((acc, r) => {
-          if (!r.timestamp_utc) return acc;
-          return !acc || new Date(r.timestamp_utc) > new Date(acc.timestamp_utc)
-            ? r
-            : acc;
-        }, null);
-
-        const lastSeen = latest?.timestamp_utc ? new Date(latest.timestamp_utc) : null;
+      const formatted = (data || []).map((device, i) => {
+        const lastSeen = latestTimes[i] ? new Date(latestTimes[i]) : null;
 
         let deviceStatus = 'NO DATA';
         if (!device.dog_id) deviceStatus = 'UNPAIRED';
@@ -120,16 +124,19 @@ export default function DeviceMonitoringScreen() {
       setDevices(formatted);
     } catch (error) {
       console.error('Device monitoring error:', error);
-      Alert.alert('Error', error.message || 'Unable to load device information.');
+      if (!silent) Alert.alert('Error', error.message || 'Unable to load device information.');
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
   };
 
+  // Load when the screen opens, then refresh every 30 s while it is open
   useFocusEffect(
     useCallback(() => {
       loadDevices();
+      const id = setInterval(() => loadDevices({ silent: true }), 30000);
+      return () => clearInterval(id);
     }, [])
   );
 

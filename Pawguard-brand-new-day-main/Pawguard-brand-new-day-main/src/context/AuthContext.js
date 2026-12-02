@@ -2,6 +2,7 @@ import React, {
   createContext,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
 
@@ -16,8 +17,27 @@ export function AuthProvider({ children }) {
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
 
+  // While a password reset is in progress, the correct code signs the user
+  // in, but the app must stay on the "New password" step. During that time
+  // login events are ignored here, so the navigator does not open the app.
+  const recoveringRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  async function applySession(newSession) {
+    if (!mountedRef.current) return;
+
+    setSession(newSession);
+    setUser(newSession?.user ?? null);
+
+    if (newSession?.user) {
+      await loadProfile(newSession.user.id);
+    } else {
+      setProfile(null);
+    }
+  }
+
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
 
     async function loadSession() {
       try {
@@ -30,26 +50,12 @@ export function AuthProvider({ children }) {
           console.log('GET SESSION ERROR:', error.message);
         }
 
-        if (!mounted) return;
-
-        setSession(session);
-        setUser(session?.user ?? null);
-
-        if (session?.user) {
-          await loadProfile(session.user.id);
-        } else {
-          setProfile(null);
-        }
+        await applySession(session);
       } catch (error) {
         console.log('LOAD SESSION ERROR:', error);
-
-        if (mounted) {
-          setSession(null);
-          setUser(null);
-          setProfile(null);
-        }
+        await applySession(null);
       } finally {
-        if (mounted) {
+        if (mountedRef.current) {
           setLoading(false);
         }
       }
@@ -59,23 +65,24 @@ export function AuthProvider({ children }) {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, newSession) => {
-      if (!mounted) return;
+    } = supabase.auth.onAuthStateChange(async (event, newSession) => {
+      if (!mountedRef.current) return;
 
-      setSession(newSession);
-      setUser(newSession?.user ?? null);
-
-      if (newSession?.user) {
-        await loadProfile(newSession.user.id);
-      } else {
-        setProfile(null);
+      // Password reset in progress: don't open the app yet.
+      // (SIGNED_OUT still goes through, so a cancelled reset clears the session.)
+      if (
+        (recoveringRef.current || event === 'PASSWORD_RECOVERY') &&
+        event !== 'SIGNED_OUT'
+      ) {
+        return;
       }
 
+      await applySession(newSession);
       setLoading(false);
     });
 
     return () => {
-      mounted = false;
+      mountedRef.current = false;
       subscription.unsubscribe();
     };
   }, []);
@@ -120,6 +127,32 @@ export function AuthProvider({ children }) {
     }
   }
 
+  // ---------------------------------------------------------
+  // Password reset (used by ForgotPasswordScreen)
+  // ---------------------------------------------------------
+
+  // Call just before checking the reset code.
+  function beginRecovery() {
+    recoveringRef.current = true;
+  }
+
+  // keepSession: true  -> new password saved, open the app signed in
+  // keepSession: false -> reset cancelled or failed, make sure nobody stays signed in
+  async function endRecovery({ keepSession }) {
+    recoveringRef.current = false;
+
+    if (keepSession) {
+      const {
+        data: { session: current },
+      } = await supabase.auth.getSession();
+      await applySession(current);
+    } else {
+      const { error } = await supabase.auth.signOut({ scope: 'local' });
+      if (error) console.log('RECOVERY SIGN OUT ERROR:', error.message);
+      await applySession(null);
+    }
+  }
+
   return (
     <AuthContext.Provider
       value={{
@@ -129,6 +162,8 @@ export function AuthProvider({ children }) {
         loading,
         signOut,
         refreshProfile: () => loadProfile(session?.user?.id),
+        beginRecovery,
+        endRecovery,
       }}
     >
       {children}

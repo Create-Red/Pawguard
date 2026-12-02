@@ -7,7 +7,7 @@
 // Bar color  = worst risk in that time (green / amber / red).
 // Tap a bar to see its value.
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 import { colors, fonts, tones } from '../Theme';
@@ -26,6 +26,9 @@ const toMs = (t) => {
   const hasZone = /(Z|[+-]\d{2}:?\d{2})$/.test(t);
   return new Date(hasZone ? t : `${t}Z`).getTime();
 };
+
+// One decimal place, or '--' when there is no value
+const fmt = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v).toFixed(1) : '--');
 
 const hourLabel = (ms) => {
   const h = new Date(ms).getHours();
@@ -65,7 +68,10 @@ export default function TempBars({ points, from, to, kind }) {
 
     (points || []).forEach((p) => {
       const ms = toMs(p.t);
-      const v = Number(p.surface_max ?? p.surface);
+      const raw = p.surface_max ?? p.surface;
+      // Number(null) is 0, so skip empty values before converting
+      if (raw === null || raw === undefined || raw === '') return;
+      const v = Number(raw);
       if (!Number.isFinite(ms) || !Number.isFinite(v)) return;
       const b = out.find((x) => ms >= x.start && ms < x.end) || out[out.length - 1];
       if (b.max === null || v > b.max) b.max = v;
@@ -75,6 +81,15 @@ export default function TempBars({ points, from, to, kind }) {
 
     return out;
   }, [points, from, to, kind]);
+
+  // New data or a different day/range: forget the tapped bar, because the
+  // same position may now be an empty bar (this caused the toFixed crash)
+  // (compare times, not Date objects, so a re-render doesn't clear the tap)
+  const fromKey = from.getTime();
+  const toKey = to.getTime();
+  useEffect(() => {
+    setSelected(null);
+  }, [fromKey, toKey, kind]);
 
   const values = bars.map((b) => b.max).filter((v) => v !== null);
   if (values.length === 0) return null;
@@ -91,12 +106,14 @@ export default function TempBars({ points, from, to, kind }) {
       ? new Date(b.start).toLocaleDateString([], { weekday: 'short' })
       : hourLabel(b.start);
 
-  const sel = selected !== null ? bars[selected] : null;
+  // Only use the tapped bar if it still exists and has a value
+  const sel = selected !== null && bars[selected] && bars[selected].max !== null ? bars[selected] : null;
   const hottestIndex = bars.reduce(
     (best, b, i) => (b.max !== null && (best === -1 || b.max > bars[best].max) ? i : best),
     -1
   );
   const shown = sel || bars[hottestIndex];
+  if (!shown) return null;
   const shownTime =
     kind === 'week'
       ? new Date(shown.start).toLocaleDateString([], { weekday: 'long' })
@@ -107,7 +124,7 @@ export default function TempBars({ points, from, to, kind }) {
       {/* Value of the tapped bar (or the hottest one) */}
       <View style={styles.readout}>
         <Text style={styles.readoutValue}>
-          {shown.max.toFixed(1)}
+          {fmt(shown.max)}
           <Text style={styles.readoutUnit}> °C</Text>
         </Text>
         <Text style={styles.readoutSub}>
@@ -132,7 +149,7 @@ export default function TempBars({ points, from, to, kind }) {
             accessibilityLabel={
               b.max === null
                 ? `${label(b)}: no data`
-                : `${label(b)}: ${b.max.toFixed(1)} degrees, ${WORD[b.risk]}`
+                : `${label(b)}: ${fmt(b.max)} degrees, ${WORD[b.risk] || ''}`
             }
           >
             {b.max === null ? (
