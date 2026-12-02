@@ -58,14 +58,33 @@ export default function LoginScreen({ navigation }) {
     setError('');
     setLoading(true);
 
+    const cleanEmail = email.trim().toLowerCase();
+
     const { error: authError } = await supabase.auth.signInWithPassword({
-      email: email.trim().toLowerCase(),
+      email: cleanEmail,
       password,
     });
 
     setLoading(false);
 
-    if (authError) setError(authError.message);
+    if (!authError) return; // AuthContext handles navigation
+
+    // Account exists but the email was never confirmed:
+    // send a fresh code and open the code screen.
+    if (
+      authError.code === 'email_not_confirmed' ||
+      /not confirmed/i.test(authError.message)
+    ) {
+      navigation.navigate('VerifyEmail', { email: cleanEmail, resend: true });
+      return;
+    }
+
+    if (authError.code === 'invalid_credentials' || /invalid login/i.test(authError.message)) {
+      setError('Wrong email or password.');
+      return;
+    }
+
+    setError(authError.message);
   }
 
   return (

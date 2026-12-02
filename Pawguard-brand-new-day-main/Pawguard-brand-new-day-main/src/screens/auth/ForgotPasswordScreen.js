@@ -1,320 +1,386 @@
-// screens/auth/ForgotPasswordScreen.js
-// Reset a forgotten password with a 6-digit code sent by email.
-//   Step 1: enter email        -> Supabase emails a code
-//   Step 2: enter code + new password
-// A code (not a link) means it works in Expo Go without deep links.
-// Needs the "Reset Password" email template to include {{ .Token }}.
+import React, { useEffect, useRef, useState } from 'react';
 
-import React, { useEffect, useState } from 'react';
 import {
-  ActivityIndicator,
-  Alert,
-  KeyboardAvoidingView,
-  Platform,
-  ScrollView,
-  StyleSheet,
+  View,
   Text,
   TextInput,
   TouchableOpacity,
-  View,
+  StyleSheet,
+  ActivityIndicator,
+  KeyboardAvoidingView,
+  ScrollView,
+  Platform,
+  Alert,
 } from 'react-native';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Icon from '../../components/Icon';
+
 import { supabase } from '../../config/supabase';
-import { colors, fonts, tones } from '../../Theme';
+import { colors, fonts } from '../../Theme';
 
-const RESEND_SECONDS = 60;
+// ---------------------------------------------------------
+// Forgot password with a 6-digit email code
+//   Step 1  email    -> supabase.auth.resetPasswordForEmail
+//   Step 2  code     -> supabase.auth.verifyOtp({ type: 'recovery' })
+//   Step 3  password -> supabase.auth.updateUser({ password })
+// ---------------------------------------------------------
 
-function Field({ label, focused, error, right, ...inputProps }) {
-  return (
-    <View style={[styles.field, focused && styles.fieldFocused, error && styles.fieldError]}>
-      <Text style={styles.fieldLabel}>{label}</Text>
-      <View style={styles.fieldRow}>
-        <TextInput style={styles.input} placeholderTextColor={colors.muted} {...inputProps} />
-        {right}
-      </View>
-    </View>
-  );
-}
+const CODE_LENGTH = 6;
+const RESEND_SECONDS = 60; // Supabase allows one email per address every 60 s
+const MIN_PASSWORD = 6; // same as SignUpScreen
+
+const isEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
 
 export default function ForgotPasswordScreen({ navigation, route }) {
-  const [step, setStep] = useState('email'); // 'email' | 'reset'
+  const insets = useSafeAreaInsets();
+
+  const [step, setStep] = useState('email'); // 'email' | 'code' | 'password'
   const [email, setEmail] = useState(route?.params?.email || '');
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [focused, setFocused] = useState(null);
-  const [loading, setLoading] = useState(false);
+
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [errorField, setErrorField] = useState(null);
-  const [resendIn, setResendIn] = useState(0);
+  const [cooldown, setCooldown] = useState(0);
 
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+
+  // Resend countdown
   useEffect(() => {
-    if (resendIn <= 0) return undefined;
-    const id = setTimeout(() => setResendIn((s) => s - 1), 1000);
+    if (cooldown <= 0) return;
+    const id = setTimeout(() => setCooldown((s) => s - 1), 1000);
     return () => clearTimeout(id);
-  }, [resendIn]);
+  }, [cooldown]);
 
-  const fail = (msg, field = null) => {
-    setError(msg);
-    setErrorField(field);
-  };
-  const clear = () => {
-    if (error) {
-      setError('');
-      setErrorField(null);
+  const cleanEmail = email.trim().toLowerCase();
+
+  // ---------------------------------------------------------
+  // Step 1: send the code
+  // ---------------------------------------------------------
+  const sendCode = async () => {
+    setError('');
+    if (!isEmail(cleanEmail)) {
+      setError('Enter a valid email address.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const { error: err } = await supabase.auth.resetPasswordForEmail(cleanEmail);
+      if (err) {
+        if (err.status === 429 || /rate|seconds/i.test(err.message)) {
+          setError('Please wait a minute before requesting another code.');
+        } else {
+          setError(err.message);
+        }
+        return;
+      }
+      // Same message whether or not the email has an account (privacy)
+      setStep('code');
+      setCode('');
+      setCooldown(RESEND_SECONDS);
+    } finally {
+      if (mounted.current) setBusy(false);
     }
   };
 
-  async function sendCode() {
-    const addr = email.trim().toLowerCase();
-    if (!/^\S+@\S+\.\S+$/.test(addr)) return fail('Please enter the email you signed up with.', 'email');
-
-    setLoading(true);
-    clear();
-    const { error: sendError } = await supabase.auth.resetPasswordForEmail(addr);
-    setLoading(false);
-
-    if (sendError) {
-      // Too many requests is the common one on the free plan
-      return fail(
-        sendError.status === 429
-          ? 'Too many requests. Please wait a few minutes and try again.'
-          : sendError.message
-      );
+  // ---------------------------------------------------------
+  // Step 2: check the code
+  // ---------------------------------------------------------
+  const verifyCode = async () => {
+    setError('');
+    if (code.length !== CODE_LENGTH) {
+      setError(`Enter the ${CODE_LENGTH}-digit code from the email.`);
+      return;
     }
 
-    setEmail(addr);
-    setStep('reset');
-    setResendIn(RESEND_SECONDS);
-  }
+    setBusy(true);
+    try {
+      const { error: err } = await supabase.auth.verifyOtp({
+        email: cleanEmail,
+        token: code,
+        type: 'recovery',
+      });
+      if (err) {
+        setError('That code is wrong or has expired. Check the email or send a new code.');
+        return;
+      }
+      setStep('password');
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
 
-  async function resetPassword() {
-    if (!/^\d{6}$/.test(code.trim())) return fail('Enter the 6-digit code from the email.', 'code');
-    if (password.length < 8) return fail('Use at least 8 characters for your new password.', 'password');
-    if (password !== confirm) return fail('The two passwords do not match.', 'confirm');
-
-    setLoading(true);
-    clear();
-
-    // 1) The code proves it's your email; this signs you in for a moment
-    const { error: verifyError } = await supabase.auth.verifyOtp({
-      email,
-      token: code.trim(),
-      type: 'recovery',
-    });
-    if (verifyError) {
-      setLoading(false);
-      return fail('That code is wrong or has expired. Check the email or send a new code.', 'code');
+  // ---------------------------------------------------------
+  // Step 3: save the new password
+  // ---------------------------------------------------------
+  const savePassword = async () => {
+    setError('');
+    if (password.length < MIN_PASSWORD) {
+      setError(`Use at least ${MIN_PASSWORD} characters.`);
+      return;
+    }
+    if (password !== confirm) {
+      setError('The passwords do not match.');
+      return;
     }
 
-    // 2) Save the new password
-    const { error: updateError } = await supabase.auth.updateUser({ password });
-    setLoading(false);
+    setBusy(true);
+    try {
+      const { error: err } = await supabase.auth.updateUser({ password });
+      if (err) {
+        if (/different from the old/i.test(err.message)) {
+          setError('Choose a password different from your old one.');
+        } else if (/session/i.test(err.message)) {
+          setError('Your reset session expired. Please request a new code.');
+          setStep('email');
+        } else {
+          setError(err.message);
+        }
+        return;
+      }
 
-    if (updateError) return fail(updateError.message, 'password');
+      // The user is now signed in with the new password.
+      Alert.alert('Password changed', 'Your new password is saved.');
+      if (mounted.current && navigation?.canGoBack?.()) navigation.goBack();
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
 
-    // You're now signed in with the new password; the app opens on its own.
-    Alert.alert('Password changed', 'Your new password is saved. Welcome back!');
-  }
+  // ---------------------------------------------------------
+  // UI
+  // ---------------------------------------------------------
+  const titles = {
+    email: ['Forgot password', 'Enter the email you signed up with. We will send you a 6-digit code.'],
+    code: ['Enter the code', `We sent a ${CODE_LENGTH}-digit code to ${cleanEmail}. It may take a minute, and check your spam folder.`],
+    password: ['New password', `Choose a new password with at least ${MIN_PASSWORD} characters.`],
+  };
+  const [title, subtitle] = titles[step];
 
-  const isEmail = step === 'email';
+  const onBack = () => {
+    setError('');
+    if (step === 'code') setStep('email');
+    else navigation?.goBack?.();
+  };
 
   return (
-    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-        <TouchableOpacity onPress={() => navigation.goBack()} hitSlop={12} style={styles.back}>
-          <Text style={styles.backText}>‹ Back to log in</Text>
-        </TouchableOpacity>
+    <KeyboardAvoidingView
+      style={styles.container}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <ScrollView
+        contentContainerStyle={[styles.scroll, { paddingTop: insets.top + 12, paddingBottom: insets.bottom + 24 }]}
+        keyboardShouldPersistTaps="handled"
+      >
+        {step !== 'password' && (
+          <TouchableOpacity style={styles.back} onPress={onBack} hitSlop={12}>
+            <Icon name="chevron-back" size={24} color={colors.ink} />
+          </TouchableOpacity>
+        )}
 
-        <View style={[styles.hero, { backgroundColor: tones.brand.bg }]}>
-          <View style={styles.heroCopy}>
-            <Text style={[styles.heroTitle, { color: tones.brand.text }]}>
-              {isEmail ? 'Forgot password?' : 'Check your email'}
-            </Text>
-            <Text style={[styles.heroText, { color: tones.brand.pillText }]}>
-              {isEmail
-                ? "No worries. We'll email you a 6-digit code to set a new one."
-                : `We sent a 6-digit code to ${email}.`}
-            </Text>
-          </View>
-        </View>
+        <Text style={styles.title}>{title}</Text>
+        <Text style={styles.subtitle}>{subtitle}</Text>
 
-        <View style={styles.form}>
-          {isEmail ? (
-            <Field
-              label="Email"
-              placeholder="you@example.com"
-              value={email}
-              onChangeText={(t) => {
-                setEmail(t);
-                clear();
-              }}
-              autoCapitalize="none"
-              autoCorrect={false}
-              autoComplete="email"
-              keyboardType="email-address"
-              textContentType="emailAddress"
-              returnKeyType="send"
-              onSubmitEditing={sendCode}
-              focused={focused === 'email'}
-              error={errorField === 'email'}
-              onFocus={() => setFocused('email')}
-              onBlur={() => setFocused(null)}
+        {step === 'email' && (
+          <TextInput
+            style={styles.input}
+            value={email}
+            onChangeText={setEmail}
+            placeholder="Email"
+            placeholderTextColor={colors.muted}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            autoComplete="email"
+            autoCorrect={false}
+            returnKeyType="send"
+            onSubmitEditing={sendCode}
+            editable={!busy}
+          />
+        )}
+
+        {step === 'code' && (
+          <>
+            <TextInput
+              style={[styles.input, styles.codeInput]}
+              value={code}
+              onChangeText={(t) => setCode(t.replace(/\D/g, '').slice(0, CODE_LENGTH))}
+              placeholder={'•'.repeat(CODE_LENGTH)}
+              placeholderTextColor={colors.muted}
+              keyboardType="number-pad"
+              maxLength={CODE_LENGTH}
+              autoComplete="one-time-code"
+              textContentType="oneTimeCode"
+              autoFocus
+              returnKeyType="done"
+              onSubmitEditing={verifyCode}
+              editable={!busy}
             />
-          ) : (
-            <>
-              <Field
-                label="6-digit code"
-                placeholder="123456"
-                value={code}
-                onChangeText={(t) => {
-                  setCode(t.replace(/\D/g, '').slice(0, 6));
-                  clear();
-                }}
-                keyboardType="number-pad"
-                textContentType="oneTimeCode"
-                autoComplete="one-time-code"
-                maxLength={6}
-                focused={focused === 'code'}
-                error={errorField === 'code'}
-                onFocus={() => setFocused('code')}
-                onBlur={() => setFocused(null)}
-              />
-              <Field
-                label="New password"
-                placeholder="At least 8 characters"
-                value={password}
-                onChangeText={(t) => {
-                  setPassword(t);
-                  clear();
-                }}
-                secureTextEntry={!showPassword}
-                autoCapitalize="none"
-                textContentType="newPassword"
-                focused={focused === 'password'}
-                error={errorField === 'password'}
-                onFocus={() => setFocused('password')}
-                onBlur={() => setFocused(null)}
-                right={
-                  <TouchableOpacity onPress={() => setShowPassword((v) => !v)} hitSlop={10}>
-                    <Text style={styles.toggle}>{showPassword ? 'Hide' : 'Show'}</Text>
-                  </TouchableOpacity>
-                }
-              />
-              <Field
-                label="Confirm new password"
-                placeholder="Type it again"
-                value={confirm}
-                onChangeText={(t) => {
-                  setConfirm(t);
-                  clear();
-                }}
-                secureTextEntry={!showPassword}
-                autoCapitalize="none"
-                textContentType="newPassword"
-                returnKeyType="done"
-                onSubmitEditing={resetPassword}
-                focused={focused === 'confirm'}
-                error={errorField === 'confirm'}
-                onFocus={() => setFocused('confirm')}
-                onBlur={() => setFocused(null)}
-              />
-            </>
-          )}
-
-          {!!error && <Text style={styles.errorText}>{error}</Text>}
-        </View>
-
-        <TouchableOpacity
-          style={[styles.primaryButton, loading && styles.dimmed]}
-          onPress={isEmail ? sendCode : resetPassword}
-          disabled={loading}
-        >
-          {loading ? (
-            <ActivityIndicator color={colors.onAccent} />
-          ) : (
-            <Text style={styles.primaryButtonText}>{isEmail ? 'Send code' : 'Save new password'}</Text>
-          )}
-        </TouchableOpacity>
-
-        {!isEmail && (
-          <View style={styles.footer}>
-            <TouchableOpacity onPress={sendCode} disabled={resendIn > 0 || loading} hitSlop={8}>
-              <Text style={[styles.footerLink, resendIn > 0 && styles.footerMuted]}>
-                {resendIn > 0 ? `Send a new code in ${resendIn}s` : 'Send a new code'}
+            <TouchableOpacity
+              onPress={sendCode}
+              disabled={cooldown > 0 || busy}
+              style={styles.linkWrap}
+            >
+              <Text style={[styles.link, (cooldown > 0 || busy) && styles.linkDisabled]}>
+                {cooldown > 0 ? `Send a new code in ${cooldown}s` : 'Send a new code'}
               </Text>
             </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => {
-                setStep('email');
-                setCode('');
-                clear();
-              }}
-              hitSlop={8}
-            >
-              <Text style={styles.footerLink}>Use a different email</Text>
-            </TouchableOpacity>
-          </View>
+          </>
         )}
+
+        {step === 'password' && (
+          <>
+            <View style={styles.passwordRow}>
+              <TextInput
+                style={[styles.input, styles.passwordInput]}
+                value={password}
+                onChangeText={setPassword}
+                placeholder="New password"
+                placeholderTextColor={colors.muted}
+                secureTextEntry={!showPassword}
+                autoCapitalize="none"
+                autoComplete="password-new"
+                autoFocus
+                editable={!busy}
+              />
+              <TouchableOpacity
+                style={styles.eye}
+                onPress={() => setShowPassword((v) => !v)}
+                hitSlop={10}
+              >
+                <Icon name={showPassword ? 'eye-off-outline' : 'eye-outline'} size={22} color={colors.muted} />
+              </TouchableOpacity>
+            </View>
+            <TextInput
+              style={styles.input}
+              value={confirm}
+              onChangeText={setConfirm}
+              placeholder="Confirm new password"
+              placeholderTextColor={colors.muted}
+              secureTextEntry={!showPassword}
+              autoCapitalize="none"
+              autoComplete="password-new"
+              returnKeyType="done"
+              onSubmitEditing={savePassword}
+              editable={!busy}
+            />
+          </>
+        )}
+
+        {!!error && <Text style={styles.error}>{error}</Text>}
+
+        <TouchableOpacity
+          style={[styles.button, busy && styles.buttonBusy]}
+          onPress={step === 'email' ? sendCode : step === 'code' ? verifyCode : savePassword}
+          disabled={busy}
+        >
+          {busy ? (
+            <ActivityIndicator color={colors.onAccent} />
+          ) : (
+            <Text style={styles.buttonText}>
+              {step === 'email' ? 'Send code' : step === 'code' ? 'Verify code' : 'Save password'}
+            </Text>
+          )}
+        </TouchableOpacity>
       </ScrollView>
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: colors.white },
-  content: { flexGrow: 1, paddingHorizontal: 20, paddingTop: 56, paddingBottom: 40 },
-  back: { alignSelf: 'flex-start' },
-  backText: { fontFamily: fonts.medium, fontSize: 15, color: colors.ink },
-
-  hero: {
-    borderRadius: 30,
-    paddingHorizontal: 22,
-    paddingVertical: 24,
-    marginTop: 28,
-  },
-  heroCopy: {},
-  heroTitle: { fontFamily: fonts.medium, fontSize: 26 },
-  heroText: { fontFamily: fonts.regular, fontSize: 14, lineHeight: 21, marginTop: 6 },
-
-  form: { marginTop: 28, gap: 12 },
-  field: {
-    backgroundColor: colors.tile,
-    borderRadius: 20,
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 10,
-    borderWidth: 2,
-    borderColor: 'transparent',
-  },
-  fieldFocused: { borderColor: colors.accent },
-  fieldError: { borderColor: colors.danger },
-  fieldLabel: { fontFamily: fonts.regular, fontSize: 12, letterSpacing: 0.6, color: colors.tileLabel },
-  fieldRow: { flexDirection: 'row', alignItems: 'center' },
-  input: {
+  container: {
     flex: 1,
+    backgroundColor: colors.white,
+  },
+  scroll: {
+    flexGrow: 1,
+    paddingHorizontal: 24,
+  },
+  back: {
+    width: 40,
+    height: 40,
+    justifyContent: 'center',
+    marginBottom: 8,
+  },
+  title: {
     fontFamily: fonts.medium,
+    fontSize: 28,
+    color: colors.ink,
+    marginTop: 8,
+  },
+  subtitle: {
+    fontFamily: fonts.regular,
+    fontSize: 15,
+    lineHeight: 21,
+    color: colors.muted,
+    marginTop: 8,
+    marginBottom: 24,
+  },
+  input: {
+    height: 54,
+    borderRadius: 18,
+    paddingHorizontal: 18,
+    backgroundColor: colors.tile,
+    fontFamily: fonts.regular,
     fontSize: 16,
     color: colors.ink,
-    paddingVertical: Platform.OS === 'ios' ? 6 : 2,
-    paddingHorizontal: 0,
+    marginBottom: 12,
   },
-  toggle: { fontFamily: fonts.medium, fontSize: 13, color: colors.ink, marginLeft: 10 },
-  errorText: { fontFamily: fonts.regular, fontSize: 13, color: colors.danger, paddingHorizontal: 4 },
-
-  primaryButton: {
-    height: 56,
-    borderRadius: 28,
+  codeInput: {
+    fontFamily: fonts.medium,
+    fontSize: 26,
+    letterSpacing: 12,
+    textAlign: 'center',
+  },
+  passwordRow: {
+    justifyContent: 'center',
+  },
+  passwordInput: {
+    paddingRight: 52,
+  },
+  eye: {
+    position: 'absolute',
+    right: 16,
+    top: 16,
+  },
+  linkWrap: {
+    alignSelf: 'center',
+    paddingVertical: 8,
+  },
+  link: {
+    fontFamily: fonts.medium,
+    fontSize: 14,
+    color: colors.ink,
+    textDecorationLine: 'underline',
+  },
+  linkDisabled: {
+    color: colors.muted,
+  },
+  error: {
+    fontFamily: fonts.regular,
+    fontSize: 14,
+    color: colors.danger,
+    marginTop: 4,
+    marginBottom: 4,
+  },
+  button: {
+    height: 54,
+    borderRadius: 27,
     backgroundColor: colors.accent,
     justifyContent: 'center',
     alignItems: 'center',
-    marginTop: 28,
+    marginTop: 16,
   },
-  primaryButtonText: { fontFamily: fonts.medium, fontSize: 16, color: colors.onAccent },
-  dimmed: { opacity: 0.5 },
-
-  footer: { alignItems: 'center', gap: 14, marginTop: 22 },
-  footerLink: { fontFamily: fonts.semibold, fontSize: 14, color: colors.ink, textDecorationLine: 'underline' },
-  footerMuted: { color: colors.muted, textDecorationLine: 'none' },
+  buttonBusy: {
+    opacity: 0.7,
+  },
+  buttonText: {
+    fontFamily: fonts.medium,
+    fontSize: 16,
+    color: colors.onAccent,
+  },
 });

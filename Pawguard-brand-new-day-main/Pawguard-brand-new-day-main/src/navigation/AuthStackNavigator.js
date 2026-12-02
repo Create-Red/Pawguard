@@ -7,6 +7,8 @@ import {
 import LoginScreen from '../screens/auth/LoginScreen';
 import SignUpScreen from '../screens/auth/SignUpScreen';
 import ForgotPasswordScreen from '../screens/auth/ForgotPasswordScreen';
+import VerifyEmailScreen from '../screens/auth/VerifyEmailScreen';
+
 const Stack =
   createNativeStackNavigator();
 
@@ -36,6 +38,14 @@ export default function AuthStackNavigator() {
           title: 'Reset Password',
         }}
       />
+      <Stack.Screen
+        name="VerifyEmail"
+        component={VerifyEmailScreen}
+        options={{
+          title: 'Verify Email',
+        }}
+      />
     </Stack.Navigator>
+    
   );
 }

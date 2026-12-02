@@ -87,6 +87,12 @@ export default function SignUpScreen({ navigation }) {
       return;
     }
 
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setError('Enter a valid email address.');
+      setErrorField('email');
+      return;
+    }
+
     if (password.length < 6) {
       setError('Your password must contain at least 6 characters.');
       setErrorField('password');
@@ -121,16 +127,20 @@ export default function SignUpScreen({ navigation }) {
         return;
       }
 
+      // Email already registered: Supabase returns a user with no identities
+      // (it does not say so directly, to protect privacy)
+      if (data.user.identities && data.user.identities.length === 0) {
+        setError('An account with this email already exists. Try logging in.');
+        setErrorField('email');
+        return;
+      }
+
       if (data.session) {
         // Signed in right away; AuthContext handles navigation.
         Alert.alert('Account created', 'Welcome to PawGuard!');
       } else {
-        // Email verification required.
-        Alert.alert(
-          'Check your email',
-          'We sent you a link to verify your account. Verify it, then log in.',
-          [{ text: 'OK', onPress: () => navigation.goBack() }]
-        );
+        // Email confirmation required: enter the 6-digit code from the email.
+        navigation.navigate('VerifyEmail', { email: email.trim().toLowerCase() });
       }
     } catch (e) {
       setError(e.message || 'Something went wrong. Please try again.');
