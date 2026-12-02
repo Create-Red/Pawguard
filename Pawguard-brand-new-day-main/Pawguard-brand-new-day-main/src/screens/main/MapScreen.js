@@ -15,12 +15,30 @@ import Glass from '../../components/Glass';
 import { supabase } from '../../config/supabase';
 import { colors, fonts, tones } from '../../Theme';
 
+// The harness uploads every ~10 s. If nothing has arrived for this long,
+// treat the device as offline (allows for a few missed uploads).
+const LIVE_WINDOW_MS = 2 * 60 * 1000;
+
+const toMs = (ts) => {
+  const t = ts ? new Date(ts).getTime() : NaN;
+  return Number.isFinite(t) ? t : null;
+};
+
 export default function MapScreen({ route }) {
   const dog = route?.params?.dog;
   const insets = useSafeAreaInsets();
 
   const [sensor, setSensor] = useState(null);
   const [loading, setLoading] = useState(true);
+  // Time of the latest reading of ANY kind (with or without a GPS fix)
+  const [lastSeen, setLastSeen] = useState(null);
+  // Ticks so the pill flips to "Offline" even when no new data arrives
+  const [now, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(id);
+  }, []);
 
   // ---------------------------------------------------------
   // Load latest GPS location (readings belong to the DOG,
@@ -34,6 +52,17 @@ export default function MapScreen({ route }) {
     }
 
     try {
+      // Latest reading of any kind, to know if the device is still sending
+      const { data: latest } = await supabase
+        .from('sensor_data')
+        .select('timestamp_utc')
+        .eq('dog_id', dog.id)
+        .order('timestamp_utc', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      setLastSeen(toMs(latest?.timestamp_utc));
+
       const { data, error } = await supabase
         .from('sensor_data')
         .select('*')
@@ -82,6 +111,10 @@ export default function MapScreen({ route }) {
         },
         (payload) => {
           const newData = payload.new;
+
+          // Any new reading means the device is on
+          setLastSeen(toMs(newData.timestamp_utc) ?? Date.now());
+          setNow(Date.now());
 
           // Only update map if GPS exists
           if (newData.latitude != null && newData.longitude != null) {
@@ -138,6 +171,24 @@ export default function MapScreen({ route }) {
 
   const tone = tones.brand;
 
+  // ---------------------------------------------------------
+  // Live / No GPS fix / Offline status
+  // ---------------------------------------------------------
+  const locationAt = toMs(sensor.timestamp_utc);
+  const seenAt = Math.max(lastSeen ?? 0, locationAt ?? 0) || null;
+  const deviceOnline = seenAt != null && now - seenAt <= LIVE_WINDOW_MS;
+  const locationFresh = locationAt != null && now - locationAt <= LIVE_WINDOW_MS;
+
+  let status;
+  if (deviceOnline && locationFresh) {
+    status = { label: 'Live', bg: tone.pill, color: tone.pillText };
+  } else if (deviceOnline) {
+    // Device is sending readings but has no GPS fix (e.g. indoors)
+    status = { label: 'No GPS fix', bg: 'rgba(0,0,0,0.06)', color: colors.muted };
+  } else {
+    status = { label: 'Offline', bg: 'rgba(0,0,0,0.06)', color: colors.muted };
+  }
+
   const extras = [];
   if (sensor.satellites != null) extras.push(`${sensor.satellites} satellites`);
   if (sensor.altitude != null) {
@@ -174,8 +225,8 @@ export default function MapScreen({ route }) {
                 })
               : 'Unknown time'}
           </Text>
-          <View style={[styles.pill, { backgroundColor: tone.pill }]}>
-            <Text style={[styles.pillText, { color: tone.pillText }]}>Live</Text>
+          <View style={[styles.pill, { backgroundColor: status.bg }]}>
+            <Text style={[styles.pillText, { color: status.color }]}>{status.label}</Text>
           </View>
         </View>
 

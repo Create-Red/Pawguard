@@ -1,5 +1,5 @@
 // components/OsmMap.js
-// Free map (OpenStreetMap data, Leaflet) shown inside a WebView.
+// Free map (Leaflet, Esri street and satellite tiles) shown inside a WebView.
 // No Google Maps, no API key, no billing. Works in Expo Go and in the APK.
 //
 //   <OsmMap
@@ -12,7 +12,11 @@
 //     onMapPress={() => ...}
 //   />
 //
+//   A "Map / Satellite" button sits on the map (position: togglePosition,
+//   'topright' by default; pass showLayerToggle={false} to hide it).
+//
 //   mapRef.current.flyTo({ latitude, longitude }, 17)
+//   mapRef.current.setSatellite(true)
 //   mapRef.current.fitAll([{ latitude, longitude }, ...], { top, right, bottom, left })
 
 import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
@@ -23,13 +27,23 @@ import { colors } from '../Theme';
 
 const LEAFLET = 'https://unpkg.com/leaflet@1.9.4/dist';
 
-// Map tiles: CARTO "Voyager" style (OpenStreetMap data). Free for small,
-// non-commercial projects like this one; attribution is shown on the map.
-const TILES = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-const ATTRIBUTION =
-  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+// Map tiles: Esri World Street Map (same free source as the satellite view).
+// Free with attribution for non-commercial use; no API key or card needed.
+// (CARTO tiles started showing "API key required", so they are no longer used.)
+const TILES =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
+const ATTRIBUTION = 'Map &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors';
 
-const buildHtml = (center, zoom) => `<!DOCTYPE html>
+// Satellite photos: Esri World Imagery, free with attribution for
+// non-commercial use like a school project; no API key or card needed.
+// Street and place names are drawn on top so it stays easy to read.
+const SAT_TILES =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const SAT_LABELS =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}';
+const SAT_ATTRIBUTION = 'Imagery &copy; Esri, Maxar, Earthstar Geographics';
+
+const buildHtml = (center, zoom, opts) => `<!DOCTYPE html>
 <html>
 <head>
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
@@ -38,6 +52,14 @@ const buildHtml = (center, zoom) => `<!DOCTYPE html>
   html, body, #map { margin: 0; padding: 0; width: 100%; height: 100%; background: #EEF1EC; }
   .leaflet-control-attribution { font-size: 10px; }
   .leaflet-tooltip { font-family: -apple-system, Roboto, sans-serif; font-size: 13px; }
+  .pg-toggle {
+    display: flex; background: #fff; border-radius: 10px; overflow: hidden;
+    box-shadow: 0 1px 4px rgba(0,0,0,.25); font-family: -apple-system, Roboto, sans-serif;
+  }
+  .pg-toggle button {
+    border: 0; background: transparent; padding: 7px 11px; font-size: 13px; color: #333;
+  }
+  .pg-toggle button.on { background: #2E7D32; color: #fff; }
 </style>
 </head>
 <body>
@@ -52,13 +74,47 @@ const buildHtml = (center, zoom) => `<!DOCTYPE html>
 
     var map = L.map('map', { zoomControl: false, attributionControl: true })
       .setView([${center.latitude}, ${center.longitude}], ${zoom});
-    L.tileLayer('${TILES}', { maxZoom: 20, subdomains: 'abcd', attribution: '${ATTRIBUTION}' }).addTo(map);
+    var street = L.tileLayer('${TILES}', { maxZoom: 20, maxNativeZoom: 19, attribution: '${ATTRIBUTION}' });
+    var satellite = L.layerGroup([
+      L.tileLayer('${SAT_TILES}', { maxZoom: 20, maxNativeZoom: 19, attribution: '${SAT_ATTRIBUTION}' }),
+      L.tileLayer('${SAT_LABELS}', { maxZoom: 20, maxNativeZoom: 19 })
+    ]);
+    var isSat = ${opts.satellite ? 'true' : 'false'};
+    (isSat ? satellite : street).addTo(map);
     map.attributionControl.setPrefix(false);
+
+    var btnMap, btnSat;
+    function setSatellite(on) {
+      if (on === isSat) return;
+      isSat = on;
+      if (on) { map.removeLayer(street); satellite.addTo(map); }
+      else { map.removeLayer(satellite); street.addTo(map); }
+      if (btnMap) { btnMap.className = on ? '' : 'on'; btnSat.className = on ? 'on' : ''; }
+      send({ type: 'layer', satellite: on });
+    }
+
+    if (${opts.showToggle ? 'true' : 'false'}) {
+      var Toggle = L.Control.extend({
+        onAdd: function () {
+          var box = L.DomUtil.create('div', 'pg-toggle');
+          btnMap = L.DomUtil.create('button', isSat ? '' : 'on', box);
+          btnMap.textContent = 'Map';
+          btnSat = L.DomUtil.create('button', isSat ? 'on' : '', box);
+          btnSat.textContent = 'Satellite';
+          L.DomEvent.disableClickPropagation(box);
+          L.DomEvent.on(btnMap, 'click', function () { setSatellite(false); });
+          L.DomEvent.on(btnSat, 'click', function () { setSatellite(true); });
+          return box;
+        }
+      });
+      new Toggle({ position: '${opts.position}' }).addTo(map);
+    }
 
     var layers = {};
     map.on('click', function () { send({ type: 'mapPress' }); });
 
     window.pg = {
+      setSatellite: setSatellite,
       setMarkers: function (list) {
         var seen = {};
         list.forEach(function (m) {
@@ -104,18 +160,34 @@ const buildHtml = (center, zoom) => `<!DOCTYPE html>
 </html>`;
 
 const OsmMap = forwardRef(function OsmMap(
-  { style, center, zoom = 15, markers = [], onMarkerPress, onMapPress, onError },
+  {
+    style,
+    center,
+    zoom = 15,
+    markers = [],
+    onMarkerPress,
+    onMapPress,
+    onError,
+    satellite = false, // start in satellite view
+    showLayerToggle = true, // show the Map / Satellite button
+    togglePosition = 'topright', // 'topleft' | 'topright' | 'bottomleft' | 'bottomright'
+    onLayerChange, // (isSatellite) => ...
+  },
   ref
 ) {
   const webRef = useRef(null);
   const [ready, setReady] = useState(false);
 
   // Build the page once (the first center/zoom); later moves use flyTo/fitAll
-  const firstView = useRef({ center, zoom });
-  const html = useMemo(
-    () => buildHtml(firstView.current.center || { latitude: 8.4542, longitude: 124.6319 }, firstView.current.zoom),
-    []
-  );
+  const firstView = useRef({ center, zoom, satellite, showLayerToggle, togglePosition });
+  const html = useMemo(() => {
+    const f = firstView.current;
+    return buildHtml(f.center || { latitude: 8.4542, longitude: 124.6319 }, f.zoom, {
+      satellite: f.satellite,
+      showToggle: f.showLayerToggle,
+      position: f.togglePosition,
+    });
+  }, []);
 
   // Commands sent before the map finishes loading wait here
   const readyRef = useRef(false);
@@ -132,6 +204,7 @@ const OsmMap = forwardRef(function OsmMap(
     flyTo: (point, z) => point && run(`pg.flyTo(${point.latitude}, ${point.longitude}, ${z || 0})`),
     fitAll: (points, pad = { top: 60, right: 60, bottom: 60, left: 60 }) =>
       run(`pg.fitAll(${JSON.stringify(points.map((p) => [p.latitude, p.longitude]))}, ${JSON.stringify(pad)})`),
+    setSatellite: (on) => run(`pg.setSatellite(${on ? 'true' : 'false'})`),
   }));
 
   // Send markers whenever they change (after the map is ready)
@@ -164,6 +237,7 @@ const OsmMap = forwardRef(function OsmMap(
     }
     else if (msg.type === 'markerPress') onMarkerPress?.(msg.id);
     else if (msg.type === 'mapPress') onMapPress?.();
+    else if (msg.type === 'layer') onLayerChange?.(msg.satellite);
     else if (msg.type === 'error') {
       console.log('MAP ERROR:', msg.message);
       onError?.(msg.message);
